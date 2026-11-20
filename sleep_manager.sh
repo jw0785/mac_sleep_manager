@@ -13,6 +13,7 @@ IDLE_DURATION_THRESHOLD=86400   # in seconds (trigger hibernate after sleep dura
 THRESHOLD_RESPONSE="hibernate" # threshold_response (hibernate or sleep)
 PERMISSION="tty"             # permission {none, tty} - prevent sleep if active tty/ssh exists
 is_tcp_keepalive=false
+BOOT_DELAY_SEC=120           # min uptime before starting; lets boot / post-update first-run tasks settle
 # darkwake, sched related
 is_calaccessd_allowed=false         # necessary for calendar time to leave. unless you don't use icalendar.
                                     # TODO: disable for now, trigger rapid consecutive darkwake and cause states desync
@@ -34,7 +35,11 @@ _BATT_CURRENT_MA=0
 _BATT_DATA_AGE=0
 _SLEEP_CURRENT_LIMIT=1500
 _BG_ASSERT_BIN="/tmp/.sleep_mgr_assert"
-_HAS_T2=$(system_profiler SPiBridgeDataType 2>/dev/null | grep -q "T2" && echo true || echo false)
+_PAGE_FAILURE_ALERTED_WAKE=""
+_PAGE_FAILURE_PURGED_WAKE=""
+_PAGE_FAILURE_CLEARED_N=0     # failure lines purge already cleared; they stay in dmesg
+_PAGE_FAILURE_CLEARED_LAST=""
+_HAS_T2=false                # probed after the boot delay
 
 start_caffeinate() {
     [[ -n "$_CAFFEINATE_PID" ]] && kill "$_CAFFEINATE_PID" 2>/dev/null
@@ -302,6 +307,141 @@ enforce_pmset() {
         sudo pmset -a lessbright 0
     fi
 }
+# after hibernation the kernel can fail to page in part of the sealed OS
+# seen: dyld shared cache in the OS cryptex -> apfs_pagein EBADMSG -> CODE SIGNING invalid page
+# every new ObjC process that touches those pages fail in dyld, loginwindow and menu based restart included,
+_page_failure_lines() {
+    # error 94 / Bad message = EBADMSG, the sealed-volume hash check failing
+    dmesg 2>/dev/null | grep -E \
+        -e 'CODE SIGNING: .*rejecting invalid page .* in file "(/System/|/usr/(lib|libexec|bin|sbin)/)' \
+        -e 'decmpfs_pagein_compressed: .*Verification failed' \
+        -e 'apfs_pagein[a-z_]*:[0-9]+: .*(error 94|Bad message)' \
+        | grep -v '"/System/Volumes/Data/'
+}
+detect_system_page_failure() {
+    local hits last
+    hits=$(_page_failure_lines)
+    [[ -z "$hits" ]] && return
+    last=$(tail -1 <<<"$hits")
+    # nothing logged since purge cleared the last batch
+    [[ "$last" == "$_PAGE_FAILURE_CLEARED_LAST" ]] && (( $(grep -c . <<<"$hits") <= _PAGE_FAILURE_CLEARED_N )) && return
+    echo "$last"
+}
+# 16 KB at a page-aligned offset, dd fails if the kernel still rejects the chunk
+_read_chunk() {
+    [[ -n "$2" ]] && dd if="$1" of=/dev/null bs=4096 skip=$(( $2 / 4096 )) count=4 2>/dev/null
+}
+# test prior failure after purge hopefully that fixes it
+probe_failed_pages() {
+    local kind f1 rest ino off f m n=0
+    while read -r kind f1 rest; do
+        case "$kind" in
+            cs) _read_chunk "$rest" "$(( f1 ))" || return 1 ;;
+            ap)
+                ino=${rest% *}; off=${rest#* }
+                if [[ "$f1" == os.dmgs* ]]; then
+                    # the OS cryptex's kernel inode numbers don't match what the graft shows, try the offset in each shared cache file instead
+                    m=0
+                    for f in /System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_*; do
+                        (( $(stat -f %z "$f" 2>/dev/null || echo 0) > off )) || continue
+                        _read_chunk "$f" "$off" || return 1
+                        m=$((m + 1))
+                    done
+                    (( m > 0 )) || return 1
+                else
+                    # sealed system volume, opened by inode through volfs
+                    _read_chunk "/.vol/$(stat -f %d /)/$ino" "$off" || return 1
+                fi ;;
+        esac
+        n=$((n + 1))
+    done < <(dmesg 2>/dev/null | grep -v '"/System/Volumes/Data/' | sed -nE \
+        -e 's/.*rejecting invalid page .* from offset (0x[0-9a-f]+) in file "(\/(System|usr\/(lib|libexec|bin|sbin))\/[^"]*)".*/cs \1 \2/p' \
+        -e 's/.*apfs_pagein:[0-9]+: ([^ ]+) ino ([0-9]+)\/.* f_offset ([0-9]+) .*error 94.*/ap \1 \2 \3/p' | sort -u)
+    (( n > 0 ))
+}
+warn_user_reboot() {
+    local console_uid console_user dir t
+    console_uid=$(stat -f %u /dev/console)
+    console_user=$(stat -f %Su /dev/console)
+    if [[ "$console_uid" == "0" || -z "$console_uid" ]]; then
+        log_msg "No GUI user logged in; cannot show reboot warning."
+        return
+    fi
+    # open/Terminal are ObjC and can be killed by the same fault, so also write to the user's open ttys
+    for t in /dev/ttys[0-9]*; do
+        [[ -c "$t" && "$(stat -f %Su "$t")" == "$console_user" ]] || continue
+        printf '\r\n\033[1;31m[sleep_manager] macOS is failing to load system code after wake. New apps will crash until reboot. Save your work, then run: sudo shutdown -r now\033[0m\r\n' 2>/dev/null > "$t" &
+    done
+    dir=$(mktemp -d /tmp/sleep_manager_alert.XXXXXX) || return
+    cat > "$dir/warning.command" <<'EOF'
+#!/bin/bash
+printf '\033[1;31m%s\033[0m\n\n' 'sleep_manager: macOS needs a restart'
+cat <<'MSG'
+After waking from sleep, macOS can no longer read part of its own system
+code correctly. Apps you open from now on will likely crash at launch
+(browsers, System Settings), and Restart in the Apple menu may do nothing.
+Apps that are already open mostly keep running, but can crash too.
+
+Save your work in open apps, then restart. Details: /tmp/sleep_manager.log
+MSG
+printf '\nPress Enter to restart now (sudo shutdown -r now), or close this window: '
+read -r _ && { sudo shutdown -r now || echo 'Restart failed. Hold the power button for 10 seconds.'; }
+EOF
+    chown -R "$console_user" "$dir"
+    chmod 755 "$dir/warning.command"
+    (
+        launchctl asuser "$console_uid" sudo -u "$console_user" open -a Terminal "$dir/warning.command" 2>/dev/null
+        rc=$?
+        if (( rc == 0 )); then
+            log_msg "Opened Terminal reboot warning."
+        else
+            log_msg "WARNING: failed to open Terminal reboot warning (exit $rc)."
+        fi
+    ) &
+}
+# the deamon breaks update. no idea how. it just does. have to abort it on update detected
+os_update_signal() {
+    local s
+    s=$(pgrep -lf 'UpdateBrainService|startosinstall|osinstallersetupd' 2>/dev/null | head -1)
+    [[ -z "$s" ]] && s=$(pmset -g assertions 2>/dev/null \
+        | grep -oE 'com\.apple\.(MAAutoClient\.softwareupdated\.msu\.(PrepareUpdate|ApplyUpdate)|SoftwareUpdate\.PostLogout)' | head -1)
+    echo "$s"
+}
+# unload for current session only
+exit_if_os_updating() {
+    local s
+    s=$(os_update_signal)
+    [[ -z "$s" ]] && return 0
+    log_msg "macOS update in progress ($s). Unloading until next boot."
+    enforce_pmset   # undo hibernate-prep pmset if we were mid hibernate_now
+    launchctl bootout system/local.me.sleep_manager 2>/dev/null
+    exit 0
+}
+# returns 1 while the system is in the broken state; warns once per wake
+check_system_integrity() {
+    local hit wake lines
+    hit=$(detect_system_page_failure)
+    [[ -z "$hit" ]] && return 0
+    wake=$(sysctl -n kern.waketime 2>/dev/null | sed 's/{ sec = \([0-9]*\).*/\1/')
+    [[ "$wake" == "$_PAGE_FAILURE_ALERTED_WAKE" ]] && return 1
+    log_msg "CRITICAL: kernel failing to page in system code: $hit"
+    # once per wake purge if page corrupted
+    if [[ "$wake" != "$_PAGE_FAILURE_PURGED_WAKE" ]]; then
+        _PAGE_FAILURE_PURGED_WAKE=$wake
+        purge 2>/dev/null
+        if probe_failed_pages; then
+            lines=$(_page_failure_lines)
+            _PAGE_FAILURE_CLEARED_N=$(grep -c . <<<"$lines")
+            _PAGE_FAILURE_CLEARED_LAST=$(tail -1 <<<"$lines")
+            log_msg "Failing chunks read clean after purge. Holding off on the reboot warning."
+            return 0
+        fi
+        log_msg "Purge didn't help (a failing chunk still fails, or none could be re-read)."
+    fi
+    _PAGE_FAILURE_ALERTED_WAKE=$wake
+    warn_user_reboot
+    return 1
+}
 handle_wake() {
     log_msg "System woke up."
     local was_hibernating=false
@@ -314,6 +454,11 @@ handle_wake() {
     fi
     start_caffeinate
     enforce_pmset
+    # prevent ObjC process crash loop in events of vm corruption
+    if ! check_system_integrity; then
+        log_msg "Skipping SMB/mpv/coreaudiod restore until reboot."
+        return
+    fi
     restore_smb_mounts
     if pgrep -x "mpv" > /dev/null; then
         killall -CONT mpv 2>/dev/null && log_msg "mpv: sent SIGCONT to surviving instances."
@@ -347,6 +492,7 @@ hibernate_now() {
         log_msg "Full wake in progress, aborting hibernate."
         return 1
     fi
+    exit_if_os_updating
     save_smb_mounts
     pause_media
     stop_caffeinate
@@ -362,6 +508,8 @@ hibernate_now() {
         enforce_pmset
         return 1
     fi
+    # just in case
+    exit_if_os_updating
     sudo pmset sleepnow
     _STATE="hibernating"
 }
@@ -379,6 +527,7 @@ sleep_now() {
         log_msg "Full wake in progress, aborting sleep."
         return 1
     fi
+    exit_if_os_updating
     save_smb_mounts
     pause_media
     enforce_pmset
@@ -392,11 +541,22 @@ sleep_now() {
         log_msg "WARNING: Sleep not honored (returned in ${elapsed}s)."
     fi
 }
+# measure boot duration for better uptime estimation
+_boot_sec=$(sysctl -n kern.boottime 2>/dev/null | sed 's/{ sec = \([0-9]*\).*/\1/')
+_uptime=$(( $(date +%s) - ${_boot_sec:-0} ))
+if (( _uptime < BOOT_DELAY_SEC )); then
+    log_msg "Booted ${_uptime}s ago; delaying start by $(( BOOT_DELAY_SEC - _uptime ))s."
+    sleep $(( BOOT_DELAY_SEC - _uptime ))
+fi
+# the one-time init below kills daemons and rewrites pmset/feature flags; don't do that mid-update
+exit_if_os_updating
 log_msg "Starting Sleep Manager..."
+_HAS_T2=$(system_profiler SPiBridgeDataType 2>/dev/null | grep -q "T2" && echo true || echo false)
 start_caffeinate
 disable_powernap
 enforce_pmset
 log_msg "Applied pmset settings."
+[[ -n "$(dmesg 2>/dev/null | head -1)" ]] || log_msg "WARNING: dmesg unreadable; post-wake integrity check is disabled."
 rm -f "$_BG_ASSERT_BIN"
 if [[ "$_HAS_T2" == true ]] && ! [[ -x "$_BG_ASSERT_BIN" ]]; then
     cc -framework IOKit -framework CoreFoundation -O2 -o "$_BG_ASSERT_BIN" -x c - <<'ASSERT_SRC'
@@ -472,6 +632,7 @@ while true; do
     else
         sleep $TIME_RESOLUTION
     fi
+    exit_if_os_updating
 
     AC_POWER=0
     _is_on_ac && AC_POWER=1
@@ -563,6 +724,8 @@ while true; do
                 enforce_pmset
                 sleep 30
                 if ! is_full_wake; then
+                    # handle scheduled "update tonight"
+                    exit_if_os_updating
                     sudo pmset sleepnow
                 else
                     log_msg "Aborted re-sleep, display is on (user woke system)."
@@ -592,6 +755,9 @@ while true; do
         fi
         if [[ "$_STATE" != "awake" ]] || [[ "$_is_new_wake" == true ]]; then
             handle_wake
+        else
+            # bad pages only fail when first read, which can be after handle_wake pass
+            check_system_integrity
         fi
     fi
     # Block sleeping if there is an active TTY session and permissions require it
