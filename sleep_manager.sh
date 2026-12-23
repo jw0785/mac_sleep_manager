@@ -279,7 +279,7 @@ restore_smb_mounts() {
 enforce_pmset() {
     sudo pmset -a hibernatemode 3
     sudo pmset -a proximitywake 0
-    # macOS doesn't re-evaluate standby/gpuswitch on source change, so we have to enforce it manually
+    # macOS doesn't re-evaluate standby on source change, so we have to enforce it manually
     if _is_on_ac; then
         sudo pmset -a standby 0
     else
@@ -288,15 +288,7 @@ enforce_pmset() {
         sudo pmset -a standbydelaylow 300 # default 10800 min
         sudo pmset -a standbydelayhigh 86400 # default 86400 min
     fi
-    local machine_model
-    machine_model=$(sysctl -n hw.model)
-    if [[ "$machine_model" == MacBook* ]] && ! sysctl hw.optional.arm64 2>/dev/null | grep -q ": 1"; then
-        if _is_on_ac; then
-            sudo pmset -a gpuswitch 1
-        else
-            sudo pmset -a gpuswitch 0
-        fi
-    fi
+    # gpuswitch doesn't take effect on intel mac with dgpu in realtime, and risk corrupt memory due to driver activity
     sudo pmset -a powernap 0
     sudo pmset -a womp 0
     if [[ "$is_tcp_keepalive" == false ]]; then
