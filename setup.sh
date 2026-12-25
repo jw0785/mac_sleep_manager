@@ -36,10 +36,10 @@ sudo bash -c "cat << 'PLIST_EOF' > \"$PLIST_PATH\"
     <true/>
     
     <key>StandardOutPath</key>
-    <string>/tmp/sleep_manager.log</string>
+    <string>/var/log/sleep_manager.log</string>
     
     <key>StandardErrorPath</key>
-    <string>/tmp/sleep_manager.err</string>
+    <string>/var/log/sleep_manager.err</string>
 </dict>
 </plist>
 PLIST_EOF"
