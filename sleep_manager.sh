@@ -259,13 +259,15 @@ disable_powernap() {
         fi
     done
 }
+# launchd minimum environment need manual impl for timeout
+_timeout() { local s=$1; shift; /usr/bin/perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
 save_smb_mounts() {
     rm -f /tmp/smb_resume.*
     local idx=0
     while read -r src; do
         echo "$src" > "/tmp/smb_resume.${idx}"
         (( idx++ ))
-    done < <(timeout 5 mount -t smbfs 2>/dev/null | awk '{print $1}')
+    done < <(_timeout 5 mount -t smbfs 2>/dev/null | awk '{print $1}')
     (( idx > 0 )) && log_msg "SMB: saved $idx active mount(s)."
 }
 restore_smb_mounts() {
@@ -285,7 +287,7 @@ restore_smb_mounts() {
         local src
         src=$(cat "$f" 2>/dev/null)
         [[ -z "$src" ]] && continue
-        if timeout 10 mount -t smbfs 2>/dev/null | grep -qF "$src"; then
+        if _timeout 10 mount -t smbfs 2>/dev/null | grep -qF "$src"; then
             log_msg "SMB: $src still mounted, skipping."
             continue
         fi
