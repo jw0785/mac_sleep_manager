@@ -272,8 +272,16 @@ _media_resume() {
             time_pos=$(cat "/tmp/mpv_resume.${idx}.time" 2>/dev/null)
             [[ -n "$pos" ]] && start_args="--playlist-start=$pos"
             [[ -n "$time_pos" && "$time_pos" != "0" && "$time_pos" != "0.000000" ]] && start_args="$start_args --start=$time_pos"
-            launchctl asuser "$console_uid" sudo -u "$console_user" "$bin" --playlist="$pl_file" $start_args >/dev/null 2>&1 &
-            _log "mpv: relaunched instance $idx with $bin (pos=$pos, time=$time_pos)."
+            (
+                launchctl asuser "$console_uid" sudo -u "$console_user" "$bin" --playlist="$pl_file" $start_args >/dev/null 2>&1 &
+                local mpv_pid=$!
+                sleep 5
+                if kill -0 "$mpv_pid" 2>/dev/null; then
+                    _log "mpv: relaunched instance $idx with $bin (pos=$pos, time=$time_pos)."
+                else
+                    _log "mpv: instance $idx exited within 5s ($bin, pos=$pos)."
+                fi
+            ) &
             rm -f "/tmp/mpv_resume.${idx}.pos" "/tmp/mpv_resume.${idx}.time" "/tmp/mpv_resume.${idx}.bin"
         done
     fi
@@ -299,20 +307,32 @@ _smb_restore() {
         rm -f /tmp/smb_resume.*
         return
     fi
+    local mounted seen=" "
+    mounted=$(_timeout 10 mount -t smbfs 2>/dev/null | awk '{print $1}' | sed 's#^//[^/]*@#//#')
     for f in /tmp/smb_resume.*; do
         [[ -f "$f" ]] || continue
-        local src
+        local src rest host share
         src=$(cat "$f" 2>/dev/null)
         [[ -z "$src" ]] && continue
-        if _timeout 10 mount -t smbfs 2>/dev/null | grep -qF "$src"; then
-            _log "SMB: $src still mounted, skipping."
+        rest="${src#//}"; host="${rest%%/*}"; host="${host##*@}"; share="${rest#*/}"; share="${share%%/*}"
+        # no user: mount table truncates the email account, so keychain misses and prompts
+        local smb_url="smb://$host/$share"
+        [[ "$seen" == *" $smb_url "* ]] && continue
+        seen="$seen$smb_url "
+        if grep -qxF "//$host/$share" <<< "$mounted"; then
+            _log "SMB: $smb_url still mounted, skipping."
             continue
         fi
-        local smb_url="smb://${src#//}"
-        launchctl asuser "$console_uid" sudo -u "$console_user" \
-            open "$smb_url" 2>/dev/null && \
-            _log "SMB: reconnecting $smb_url" || \
-            _log "SMB: failed to open $smb_url"
+        _log "SMB: reconnecting $smb_url"
+        local up=false
+        for _ in $(seq 30); do nc -z -G 1 "$host" 445 2>/dev/null && up=true && break; sleep 1; done
+        if [[ "$up" == false ]]; then
+            _log "SMB: $host unreachable after 30s, skipping $smb_url"
+            continue
+        fi
+        _timeout 60 launchctl asuser "$console_uid" sudo -u "$console_user" \
+            osascript -e "mount volume \"$smb_url\"" >/dev/null 2>&1 \
+            && _log "SMB: mounted $smb_url" || _log "SMB: failed to mount $smb_url"
     done
     rm -f /tmp/smb_resume.*
 }
@@ -764,6 +784,7 @@ handle_wake() {
         _log "Skipping SMB/mpv/coreaudiod restore until reboot."
         return
     fi
+    # blocking in case media player use file before mount
     _smb_restore
     _media_resume
     if [[ "$was_hibernating" == true ]]; then
